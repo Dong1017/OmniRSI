@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -22,6 +23,7 @@ from inferrsi.box.repos.vllm_ascend import (
     ZygoteCampaign,
     ZygoteCampaignConfig,
     ZygotePreloadPolicy,
+    discover_ascend_container_devices,
     parse_npu_smi_hbm_mb,
     probe_ascend_hbm_mb,
     reconcile_campaign,
@@ -1362,3 +1364,334 @@ def test_reconcile_resident_cleanup_returns_none_when_zygote_cleaned_and_unquara
     receipt_path.write_text(json.dumps(tampered), encoding="utf-8")
     with pytest.raises(ValueError, match="Zygote cleanup receipt"):
         reconcile_resident_cleanup(session_root, resident_proof)
+
+
+def test_discover_ascend_container_devices_filters_char_devices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from inferrsi.box.repos.vllm_ascend import zygote_campaign as zc
+
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+    char_names = {"davinci7", "davinci2", "davinci_manager"}
+    for name in ("davinci7", "davinci2", "davinci_manager", "davinci9"):
+        (dev_dir / name).write_text("", encoding="utf-8")
+    (dev_dir / "davinci5").mkdir()
+    if hasattr(os, "symlink"):
+        (dev_dir / "davinci3").symlink_to(dev_dir / "davinci7")
+
+    class _FakeEntry:
+        def __init__(self, real_entry: os.DirEntry[str]):
+            self._real = real_entry
+            self.name = real_entry.name
+
+        def stat(self, *, follow_symlinks: bool = True):
+            st = self._real.stat(follow_symlinks=follow_symlinks)
+            if self.name in char_names and not stat.S_ISLNK(st.st_mode):
+                return SimpleNamespace(st_mode=stat.S_IFCHR | 0o660)
+            return st
+
+    real_scandir = os.scandir
+
+    @contextmanager
+    def _fake_scandir(path):
+        with real_scandir(path) as entries:
+            yield [_FakeEntry(e) for e in entries]
+
+    monkeypatch.setattr(zc.os, "scandir", _fake_scandir)
+    assert discover_ascend_container_devices(dev_dir) == (2, 7)
+
+    empty_dir = tmp_path / "empty_dev"
+    empty_dir.mkdir()
+    assert discover_ascend_container_devices(empty_dir) is None
+    assert discover_ascend_container_devices(tmp_path / "missing_dev") is None
+
+    monkeypatch.setattr(zc.sys, "platform", "win32")
+    assert discover_ascend_container_devices(Path("/dev")) is None
+
+
+def test_resolve_ascend_physical_devices_container_davinci_mapping():
+    obs8 = {i: 4750.0 for i in range(8)}
+    # Single-card Docker (--device=/dev/davinci7) with host-wide /usr/local/dcmi npu-smi.
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0", {}, observed_devices=obs8, container_devices=(7,)
+        )
+        == (7,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "0"},
+            observed_devices=obs8,
+            container_devices=(7,),
+        )
+        == (7,)
+    )
+    # Multi-card Docker subset (--device=/dev/davinci4 --device=/dev/davinci5).
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+        == (4, 5)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0", {}, observed_devices=obs8, container_devices=(4, 5)
+        )
+        == (4,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-5", {}, observed_devices=obs8, container_devices=(4, 5)
+        )
+        == (5,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "0,1"},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+        == (4, 5)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_VISIBLE_DEVICES": "4,5"},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+        == (4, 5)
+    )
+    # Non-zero-based container (1, 2): ASCEND_RT_VISIBLE_DEVICES=1 is logical index 1 -> NPU 2,
+    # while ASCEND_VISIBLE_DEVICES=1 refers to mapped physical NPU 1.
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "1"},
+            observed_devices=obs8,
+            container_devices=(1, 2),
+        )
+        == (2,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_VISIBLE_DEVICES": "1"},
+            observed_devices=obs8,
+            container_devices=(1, 2),
+        )
+        == (1,)
+    )
+    # Physical-only alt variables must NOT silently reinterpret unmapped IDs as logical indices.
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_VISIBLE_DEVICES": "1"},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+        )
+        == (1,)
+    )
+    # Matching logical ASCEND_RT_VISIBLE_DEVICES + physical ASCEND_VISIBLE_DEVICES agree,
+    # while reversed ordering fails closed as a conflict.
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "0,1", "ASCEND_VISIBLE_DEVICES": "4,5"},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+        == (4, 5)
+    )
+    with pytest.raises(ValueError, match="conflicting_visible_device_env"):
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "1,0", "ASCEND_VISIBLE_DEVICES": "4,5"},
+            observed_devices=obs8,
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+    # Partial DCMI snapshot must not truncate mapped container cards into a topology error.
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {},
+            observed_devices={4: 4750.0},
+            container_devices=(4, 5),
+            tensor_parallel_size=2,
+        )
+        == (4, 5)
+    )
+    # Insufficient container cards for TP=2 must return a short tuple (fail closed downstream).
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {},
+            observed_devices=obs8,
+            container_devices=(7,),
+            tensor_parallel_size=2,
+        )
+        == (7,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_VISIBLE_DEVICES": "5"},
+            observed_devices={4: 4750.0},
+            container_devices=(4, 5),
+        )
+        == (5,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_VISIBLE_DEVICES": "4"},
+            observed_devices={5: 4750.0},
+            container_devices=(4, 5),
+        )
+        == (4,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"NPU_VISIBLE_DEVICES": "5"},
+            observed_devices={4: 4750.0},
+            container_devices=(4, 5),
+        )
+        == (5,)
+    )
+    assert (
+        resolve_ascend_physical_devices(
+            "npu-0",
+            {"ASCEND_RT_VISIBLE_DEVICES": "1"},
+            observed_devices={4: 4750.0},
+            container_devices=(4, 5),
+        )
+        == (5,)
+    )
+    with pytest.raises(ValueError, match="container_devices"):
+        resolve_ascend_physical_devices("npu-0", {}, container_devices=(-1,))
+    with pytest.raises(ValueError, match="container_devices"):
+        resolve_ascend_physical_devices("npu-0", {}, container_devices=(True,))
+
+
+@POSIX_ONLY
+def test_resolve_zygote_plan_container_single_and_subset_mapping(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from inferrsi.box.repos import vllm_ascend as ascend_pkg
+
+    ws = tmp_path / "ws_davinci"
+    _write_standin_ws(ws)
+    obs8 = {i: 4750.0 + i for i in range(8)}
+    monkeypatch.setattr(ascend_pkg, "query_ascend_hbm_snapshot", lambda **_k: dict(obs8))
+    monkeypatch.setattr(
+        ascend_pkg,
+        "probe_ascend_hbm_mb",
+        lambda devs, **_k: {str(d): obs8[d] for d in devs if d in obs8},
+    )
+
+    def _plan(
+        *,
+        container_devs: tuple[int, ...],
+        tp: int = 1,
+        env: dict[str, str] | None = None,
+        explicit_physical: list[int] | None = None,
+        obs: dict[int, float] | None = None,
+    ):
+        snap = obs8 if obs is None else obs
+        monkeypatch.setattr(ascend_pkg, "query_ascend_hbm_snapshot", lambda **_k: dict(snap))
+        monkeypatch.setattr(
+            ascend_pkg,
+            "probe_ascend_hbm_mb",
+            lambda devs, **_k: {str(d): snap[d] for d in devs if d in snap},
+        )
+        monkeypatch.setattr(ascend_pkg, "discover_ascend_container_devices", lambda: container_devs)
+        spec = _standin_spec(ws, tmp_path / f"st_{tp}_{container_devs}", device="npu-0", tp=tp)
+        z_extra = {"physical_devices": explicit_physical} if explicit_physical is not None else {}
+        search = NativeVllmBoxSearch(
+            tmp_path / f"dir_{tp}_{container_devs}",
+            spec,
+            _zygote_settings(enabled=True, **z_extra),
+            None,
+            session_root=tmp_path / "sess",
+        )
+        zcfg = search._zygote_settings
+        state = dict(search._zygote_state)
+        plan = search._resolve_zygote_plan(
+            zcfg, state, ws, dict(env or {}), {}, "fake-vllm", None,
+        )
+        return plan, state
+
+    def _validate_cfg(plan: dict) -> None:
+        ZygoteCampaignConfig(
+            campaign_dir=tmp_path / "cfg_check",
+            device_id="npu-0",
+            physical_devices=plan["physical_devices"],
+            tensor_parallel_size=plan["tp"],
+            env=plan["zygote_env"],
+            container_devices=plan["container_devices"],
+        ).validate()
+
+    # 1. Single-card Docker (--device=/dev/davinci7) + 8-card host DCMI:
+    #    monitor physical NPU 7, do NOT inject ASCEND_RT_VISIBLE_DEVICES=7.
+    plan1, _ = _plan(container_devs=(7,))
+    assert plan1 is not None
+    assert plan1["physical_devices"] == (7,)
+    assert plan1["child_device_env"] == {}
+    assert "ASCEND_RT_VISIBLE_DEVICES" not in plan1["zygote_env"]
+    _validate_cfg(plan1)
+
+    # 2. Multi-card subset Docker (--device=/dev/davinci4 --device=/dev/davinci5), TP=2:
+    #    monitor physical (4, 5), inject container-local logical indices "0,1" into RT var
+    #    while keeping physical IDs "4,5" in ASCEND_VISIBLE_DEVICES / NPU_VISIBLE_DEVICES.
+    plan2, _ = _plan(
+        container_devs=(4, 5),
+        tp=2,
+        env={"ASCEND_VISIBLE_DEVICES": "4,5", "NPU_VISIBLE_DEVICES": "4,5"},
+    )
+    assert plan2 is not None
+    assert plan2["physical_devices"] == (4, 5)
+    assert plan2["child_device_env"] == {
+        "ASCEND_RT_VISIBLE_DEVICES": "0,1",
+        "ASCEND_VISIBLE_DEVICES": "4,5",
+        "NPU_VISIBLE_DEVICES": "4,5",
+    }
+    _validate_cfg(plan2)
+
+    # 3. Non-zero-based subset (1, 2) with explicit ASCEND_RT_VISIBLE_DEVICES=1:
+    #    monitor physical (2,) and preserve logical index "1" for the child.
+    plan3, _ = _plan(container_devs=(1, 2), env={"ASCEND_RT_VISIBLE_DEVICES": "1"})
+    assert plan3 is not None
+    assert plan3["physical_devices"] == (2,)
+    assert plan3["child_device_env"] == {"ASCEND_RT_VISIBLE_DEVICES": "1"}
+    _validate_cfg(plan3)
+
+    # 4. Unmapped physical ASCEND_VISIBLE_DEVICES=1 inside (4, 5) fails closed (no logical remap).
+    with pytest.raises(BoxSearchError, match="outside container-mapped /dev/davinci"):
+        _plan(container_devs=(4, 5), env={"ASCEND_VISIBLE_DEVICES": "1"})
+
+    # 5. Explicit physical device outside container-mapped /dev/davinci* fails closed.
+    with pytest.raises(BoxSearchError, match="outside container-mapped /dev/davinci"):
+        _plan(container_devs=(7,), explicit_physical=[0])
+
+    # 6. Partial DCMI snapshot missing one mapped card surfaces HBM probe unavailability,
+    #    not container topology under-provisioning.
+    with pytest.raises(BoxSearchError, match="Ascend HBM probe"):
+        _plan(container_devs=(4, 5), tp=2, obs={4: 4750.0})
+    with pytest.raises(BoxSearchError, match="Ascend HBM probe"):
+        _plan(container_devs=(4, 5), env={"ASCEND_VISIBLE_DEVICES": "5"}, obs={4: 4750.0})
+
+    # 7. Insufficient container cards for TP=2 fails closed instead of grabbing host cards 0,1.
+    with pytest.raises(BoxSearchError, match="at least world_size physical devices"):
+        _plan(container_devs=(7,), tp=2)
