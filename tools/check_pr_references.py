@@ -33,6 +33,21 @@ ADVICE = (
     "See working rule 6 in docs/agent-collaboration.md."
 )
 
+# The advisory check looks for the information, not the template's exact headings.
+VERIFICATION_HEADING = re.compile(
+    r"^\s{0,3}#{1,6}\s+.*\b(?:verif\w*|test\w*|check\w*|validat\w*|evidence|result\w*)\b",
+    re.IGNORECASE | re.MULTILINE,
+)
+VERIFICATION_STATEMENT = re.compile(
+    r"\b(?:pytest|ruff|tox|nox|unittest|npm test|mvn test|cargo test|go test|"
+    r"tests?|tested|passing|passed|failed|verified|verification)\b",
+    re.IGNORECASE,
+)
+VERIFICATION_ADVICE = (
+    "PR body states no verification method. Say what you ran and what you did "
+    "not; any heading or wording is acceptable."
+)
+
 
 def violations(body: str) -> list[tuple[int, str]]:
     return [
@@ -40,6 +55,14 @@ def violations(body: str) -> list[tuple[int, str]]:
         for number, line in enumerate(body.splitlines(), 1)
         if CLOSING.search(line)
     ]
+
+
+def verification_advice(body: str) -> str | None:
+    if VERIFICATION_HEADING.search(body) or any(
+        VERIFICATION_STATEMENT.search(line) for line in body.splitlines()
+    ):
+        return None
+    return VERIFICATION_ADVICE
 
 
 def anchor_section(markdown: str) -> str | None:
@@ -121,6 +144,8 @@ def main() -> int:
         print(f"line {number}: closing syntax in PR body: {line}")
     if found:
         print(ADVICE)
+    if advice := verification_advice(body):
+        print(f"::warning::{advice}")
     if base := os.environ.get("PR_BASE_SHA"):
         _advise_on_contract_scope(body, base)
     return 1 if found else 0

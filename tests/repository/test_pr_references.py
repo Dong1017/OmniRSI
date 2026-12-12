@@ -65,10 +65,40 @@ def test_crlf_body_reports_the_original_line_number():
 def test_pull_request_template_passes():
     template = (ROOT / ".github/PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
     assert check.violations(template) == []
+    assert check.verification_advice(template) is None
+
+
+@pytest.mark.parametrize("body", [
+    "Refs #1\n\n## Verification\n- pytest: 3 passed",
+    "Refs #1\n\n### Tests run\n- `pytest` passed",
+    "Refs #1\n\nNo tests were run; no device was available.",
+    "Refs #1\n\nVerified on CPU with ruff.",
+])
+def test_verification_advice_accepts_any_stated_method(body):
+    assert check.verification_advice(body) is None
+
+
+@pytest.mark.parametrize("body", [
+    "Refs #1",
+    "Refs #1\n\n## Limitations\n- No device was available.",
+    "Refs #1\n\nTwo defects fixed; acceptance set produced. Details follow in a comment.",
+])
+def test_verification_advice_warns_without_a_statement(body):
+    assert check.verification_advice(body) == check.VERIFICATION_ADVICE
+
+
+def test_verification_warning_does_not_fail_the_check(monkeypatch, capsys):
+    monkeypatch.setenv("PR_BODY", "Refs #1\n\nChanges only.\n")
+    assert check.main() == 0
+    out = capsys.readouterr().out
+    assert "::warning::" in out and check.VERIFICATION_ADVICE in out
 
 
 def test_main_reports_each_line_and_fails(monkeypatch, capsys):
-    monkeypatch.setenv("PR_BODY", "Refs #1\nThis PR does not close #2.\nCloses #3\n")
+    monkeypatch.setenv(
+        "PR_BODY",
+        "Refs #1\nThis PR does not close #2.\nCloses #3\nTests: passed.\n",
+    )
     assert check.main() == 1
     out = capsys.readouterr().out.splitlines()
     assert out[:2] == [
@@ -79,7 +109,7 @@ def test_main_reports_each_line_and_fails(monkeypatch, capsys):
 
 
 def test_main_passes_silently(monkeypatch, capsys):
-    monkeypatch.setenv("PR_BODY", "Refs #1\nRefs #3\n")
+    monkeypatch.setenv("PR_BODY", "Refs #1\nRefs #3\n\nTests: passed.\n")
     assert check.main() == 0
     assert capsys.readouterr().out == ""
 
