@@ -1,0 +1,60 @@
+name: CPU evidence review pilot
+
+on:
+  pull_request:
+    branches: [codex/a2-pilot-base]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+  issues: read
+
+concurrency:
+  group: a2-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  pending:
+    if: >-
+      github.event.repository.fork &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/a2-pilot' &&
+      github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    outputs:
+      key: ${{ steps.watch.outputs.key }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Test receipt and policy boundaries
+        run: |
+          python3 -m pip install pytest PyYAML
+          PYTHONPATH=.:src python3 -m pytest -q tests/repository/test_a2_pilot.py
+      - name: Observe the delayed receipt via GitHub alone
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/repository/a2_pilot.py watch
+
+  review:
+    needs: pending
+    if: needs.pending.outputs.key != ''
+    name: ${{ needs.pending.outputs.key || 'Review withheld' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Recheck the PR and recompute the independent final
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_KEY: ${{ needs.pending.outputs.key }}
+        run: python3 tests/repository/a2_pilot.py review
