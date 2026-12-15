@@ -1,4 +1,4 @@
-name: A2 evidence pilot (CPU only)
+name: CPU evidence review pilot
 
 on:
   pull_request:
@@ -10,51 +10,57 @@ permissions:
   actions: read
   checks: read
   pull-requests: read
+  issues: read
 
 concurrency:
   group: a2-pilot-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
 jobs:
-  source:
+  pending:
     if: >-
       github.event.repository.fork &&
       github.event.pull_request.head.repo.full_name == github.repository &&
       github.head_ref == 'codex/a2-pilot' &&
       github.event.pull_request.draft
-    name: A2 pilot CPU fixture
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 18
     outputs:
-      check: ${{ steps.waiting.outputs.check }}
+      key: ${{ steps.watch.outputs.key }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Observe the running check
-        id: waiting
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 tests/repository/a2_pilot.py waiting
-      - name: Verify synthetic receipts and render the Buildkite step
+      - name: Test receipt and policy boundaries
         run: |
           python3 -m pip install pytest PyYAML
-          python3 -m pytest -v tests/repository/test_a2_pilot.py
+          PYTHONPATH=.:src python3 -m pytest -q tests/repository/test_a2_pilot.py
+      - name: Observe the delayed receipt via GitHub alone
+        id: watch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/repository/a2_pilot.py watch
 
-  observe:
-    needs: source
-    if: always() && needs.source.outputs.check != ''
-    name: GitHub-only review replay
+  review:
+    needs: pending
+    if: needs.pending.outputs.key != ''
+    name: Review CPU evidence
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
-      - name: Observe the same check twice without Buildkite access
+      - name: Recheck the PR and recompute the independent final
         env:
           GH_TOKEN: ${{ github.token }}
-          EXPECTED_CHECK: ${{ needs.source.outputs.check }}
-        run: python3 tests/repository/a2_pilot.py replay
+          EXPECTED_KEY: ${{ needs.pending.outputs.key }}
+        run: python3 tests/repository/a2_pilot.py review
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.pending.outputs.key }}
+          path: review.md
+          retention-days: 14
+          if-no-files-found: error

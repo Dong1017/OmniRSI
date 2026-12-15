@@ -1,7 +1,8 @@
-"""Offline boundaries of the CPU-only A2 notification pilot."""
+"""Fork-only CPU evidence and historical gate tests. No device required."""
 
+import base64
 import copy
-import hashlib
+import gzip
 import json
 import subprocess
 import sys
@@ -10,136 +11,105 @@ from pathlib import Path
 import pytest
 import yaml
 
-from tests.repository.a2_pilot import DUPLICATE, JOB, READY, WAIT, observe, replay
+from tests.repository.a2_cpu import measure, packet
+from tests.repository.a2_pilot import RELEASE, RUN, decide, digest, verify
 
 ROOT = Path(__file__).resolve().parents[2]
-REPO = "sample/fork"
 SHA = "a" * 40
+JOB = "11111111-1111-1111-1111-111111111111"
 
 
 def test_only_the_a2_execution_step_notifies():
     command = [sys.executable, "-X", "utf8", ROOT / ".buildkite/upload_pipeline.py"]
-    rendered = subprocess.check_output(command)
-    steps = yaml.safe_load(rendered)["steps"][0]["steps"]
+    steps = yaml.safe_load(subprocess.check_output(command))["steps"][0]["steps"]
     assert [s["key"] for s in steps if "notify" in s] == ["qwen-image-agent-a2"]
     notify, = next(s["notify"] for s in steps if s["key"] == "qwen-image-agent-a2")
     assert notify["github_check"]["name"] == "inferrsi/a2-job"
 
 
-def receipt_matches(auth, receipt, raw):
-    """Check synthetic binding only. The public execution signal cannot prove this."""
-    if not raw or hashlib.sha256(raw).hexdigest() != receipt["campaign_result_sha256"]:
-        return False
-    report = json.loads(raw)
-    return (
-        auth["authorization"]["inferrsi_revision"] == SHA
-        and receipt["baseline_revision"] == auth["baseline_revision"] == "b" * 40
-        and report["final"]["attempt_id"] == receipt["final_attempt_id"]
-        and report["final"]["binding"]["verified"] is receipt["binding_verified"] is True
-        and receipt["final_retest_initiator"] == "agent"
-        and report["acceptance"]["verdict"] == receipt["verdict"] == "PASS"
-    )
+@pytest.fixture(scope="module")
+def cpu(tmp_path_factory):
+    root = tmp_path_factory.mktemp("cpu")
+    measure(root)
+    return packet(root, SHA, JOB)
 
 
-def test_synthetic_receipts_need_the_matching_original():
-    raw = json.dumps({
-        "final": {"attempt_id": "trial", "binding": {"verified": True}},
-        "acceptance": {"verdict": "PASS"},
-    }).encode()
-    auth = {"authorization": {"inferrsi_revision": SHA}, "baseline_revision": "b" * 40}
-    receipt = {
-        "baseline_revision": "b" * 40, "campaign_result_sha256": hashlib.sha256(raw).hexdigest(),
-        "final_attempt_id": "trial", "final_retest_initiator": "agent",
-        "binding_verified": True, "verdict": "PASS",
-    }
-    assert receipt_matches(auth, receipt, raw)
-    assert not receipt_matches(auth, receipt, None)
-    assert not receipt_matches(auth, receipt, raw + b" ")
+def test_native_report_and_measurements(cpu):
+    before, after, receipt = verify(cpu, SHA, JOB)
+    assert before > after and receipt["verdict"] == "PASS"
     for field in receipt:
-        assert not receipt_matches(auth, {**receipt, field: None}, raw)
-    auth["authorization"]["inferrsi_revision"] = "c" * 40
-    assert not receipt_matches(auth, receipt, raw)
-
-
-@pytest.fixture
-def snapshot():
-    origin = {"full_name": REPO}
-    done = {"status": "completed", "conclusion": "success", "head_sha": SHA, "name": JOB}
-    return {
-        "pulls/1": {
-            "number": 1, "state": "open", "draft": True, "labels": [],
-            "head": {"repo": origin, "sha": SHA, "ref": "codex/a2-pilot"},
-            "base": {"repo": origin, "ref": "codex/a2-pilot-base"},
-        },
-        "actions/runs/2": {
-            "event": "pull_request", "id": 2, "head_sha": SHA, "run_attempt": 3,
-            "path": ".github/workflows/a2-pilot.yml", "head_repository": origin,
-            "check_suite_id": 4,
-        },
-        "actions/runs/2/attempts/3/jobs": {"jobs": [
-            {**done, "run_id": 2, "check_run_url": "https://example.org/check-runs/5"},
-            {**done, "name": "unrelated publisher", "conclusion": "failure"},
-        ]},
-        "check-runs/5": {
-            **done, "id": 5, "app": {"slug": "github-actions"}, "check_suite": {"id": 4},
-            "pull_requests": [],
-        },
-    }
-
-
-def read(data, expected=5):
-    def get(path):
-        return data[path.removeprefix(f"repos/{REPO}/")]
-
-    return observe(REPO, 1, SHA, 2, 3, expected, get=get)[1]
-
-
-def test_same_head_wait_resume_duplicate_and_revoke(snapshot, tmp_path):
-    marker = tmp_path / "resume"
-    check = snapshot["check-runs/5"]
-    check.update(status="in_progress", conclusion=None)
-    assert read(snapshot) == WAIT
-    assert replay(read(snapshot), marker) == "HOLD"
-    check.update(status="completed", conclusion="success")
-    assert replay(read(snapshot), marker) == READY
-    assert replay(read(snapshot), marker) == DUPLICATE
-    check.update(conclusion="cancelled")
-    assert replay(read(snapshot), marker) == "HOLD"
-
-
-def test_mismatches_fail_closed(snapshot):
-    for path, key, wrong in [
-        ("pulls/1", "number", 9),
-        ("pulls/1", "labels", [{"name": "bot:stop"}]),
-        ("pulls/1", "state", "closed"),
-        ("actions/runs/2", "head_repository", {"full_name": "sample/other"}),
-        ("actions/runs/2", "run_attempt", 4),
-        ("actions/runs/2", "path", "different-workflow"),
-        ("check-runs/5", "app", {"slug": "impostor"}),
-        ("check-runs/5", "head_sha", "c" * 40),
-        ("check-runs/5", "check_suite", {"id": 7}),
-    ]:
-        changed = copy.deepcopy(snapshot)
-        changed[path][key] = wrong
         with pytest.raises(ValueError):
-            read(changed)
+            verify({**cpu, "receipt": {**receipt, field: None}}, SHA, JOB)
+    for field in ("campaign", "head", "job", "results"):
+        with pytest.raises(ValueError):
+            verify({**cpu, field: "" if field != "results" else {}}, SHA, JOB)
+    key = "execution/measurement-001-candidate/result.json"
+    with pytest.raises(ValueError, match="digest"):
+        verify({**cpu, "results": {**cpu["results"], key: cpu["results"][key] + " "}}, SHA, JOB)
+
+
+@pytest.mark.parametrize("bad", ["unbound", "delivery", "final", "score", "quality", "mixed"])
+def test_even_with_rehashed_report(cpu, bad):
+    data = copy.deepcopy(cpu)
+    doc = json.loads(data["campaign"])
+    if bad == "unbound":
+        doc["final"]["binding"]["verified"] = False
+    elif bad == "delivery":
+        doc["acceptance"]["delivery_accepted"] = False
+    elif bad == "final":
+        doc["final"] = None
+    elif bad == "score":
+        doc["metrics"][-1]["candidate"] /= 2
+    elif bad == "quality":
+        doc["checks"][-1]["observation"]["quality_passed"] = False
+    else:
+        doc["final"]["fingerprint"] = doc["baseline"]["fingerprint"]
+    data["campaign"] = json.dumps(doc)
+    data["receipt"]["campaign_result_sha256"] = digest(data["campaign"])
     with pytest.raises(ValueError):
-        read(snapshot, expected=6)
-    snapshot["pulls/1"]["head"]["sha"] = "c" * 40
+        verify(data, SHA, JOB)
+
+
+def test_late_receipt_and_stale_checks(cpu):
+    encoded = base64.b64encode(gzip.compress(json.dumps(cpu).encode())).decode()
+    url = "https://buildkite.com/dong1017/omnirsi-check-pilot/builds/"
+    run = dict(id=1, head_sha=SHA, name=RUN, status="completed", conclusion="success",
+               app={"id": 805657, "slug": "buildkite"}, pull_requests=[{"number": 10}],
+               details_url=url + "1#" + JOB, output={"summary": digest(encoded)})
+    release = dict(run, name=RELEASE, id=2, output={"text": encoded},
+                   details_url=url + "1#" + JOB.replace("1", "2"))
+    assert decide([run], SHA, 10) == "WAITING_EVIDENCE"
+    assert decide([run, release], SHA, 10)[:2] == (1, 2)
+    newer = dict(run, details_url=url + "2#" + JOB, status="in_progress")
+    assert decide([run, release, newer], SHA, 10) == "WAITING_BUILD"
+    assert decide([run, dict(release, details_url=url + "2#" + JOB)], SHA, 10) == "WAITING_BUILD"
+    for bad in (dict(app={"slug": "buildkite", "id": 1}), dict(details_url=url + "1#" + JOB),
+                dict(head_sha="b" * 40), dict(conclusion="failure"), dict(pull_requests=[]),
+                dict(output={"text": encoded + "x"})):
+        with pytest.raises(ValueError):
+            decide([run, {**release, **bad}], SHA, 10)
     with pytest.raises(ValueError):
-        read(snapshot)
+        decide([run, release, release], SHA, 10)
 
 
-def test_failed_job_blocks_even_with_successful_check(snapshot, tmp_path):
-    job = snapshot["actions/runs/2/attempts/3/jobs"]["jobs"][0]
-    job["conclusion"] = "failure"
-    assert replay(read(snapshot), tmp_path / "resume") == "HOLD"
+def test_two_workloads_rounded_log_replay_only(monkeypatch):
+    """Four changes can have mixed signs even when the best-metric gate passes."""
+    monkeypatch.syspath_prepend(str(ROOT / "tests/e2e"))
+    from omni_bench_trial import compare_metrics, performance_gate
 
+    path = ROOT / "tests/e2e/task/qwen-image-21-turbo-agent.json"
+    task = json.loads(path.read_bytes())["omni_bench"]
+    cases = task["upstream_cases"]
+    limit = task["performance_gate"]["max_regression_pct"]
 
-@pytest.mark.parametrize("guard", [
-    {"voted": True}, {"invited": False}, {"stopped": True}, {"code_blocked": True},
-])
-def test_success_does_not_override_review_controls(guard, tmp_path):
-    marker = tmp_path / "resume"
-    assert replay(READY, marker, **guard) == "HOLD"
-    assert not marker.exists()
+    def metrics(ms, duration):
+        return {"mean_e2el_ms": ms, "request_throughput": 20 / duration}
+
+    rows = {k: compare_metrics(metrics(*b), metrics(*a), task["metrics"])
+            for k, a, b in zip(cases, [(9136.58, 183.13), (11513.41, 230.69)],
+                                [(9122.93, 182.89), (11545.68, 231.34)], strict=True)}
+    assert performance_gate(rows, limit)["passed"]
+    assert rows[cases[0]]["mean_e2el_ms"]["change_pct"] < 0
+    assert rows[cases[1]]["request_throughput"]["change_pct"] < 0
+    rows[cases[1]]["mean_e2el_ms"]["change_pct"] = 5.001
+    assert not performance_gate(rows, limit)["passed"]
