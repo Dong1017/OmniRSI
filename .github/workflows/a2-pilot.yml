@@ -1,0 +1,60 @@
+name: A2 evidence pilot (CPU only)
+
+on:
+  pull_request:
+    branches: [codex/a2-pilot-base]
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  pull-requests: read
+
+concurrency:
+  group: a2-pilot-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  source:
+    if: >-
+      github.event.repository.fork &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'codex/a2-pilot' &&
+      github.event.pull_request.draft
+    name: A2 pilot CPU fixture
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      check: ${{ steps.waiting.outputs.check }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Observe the running check
+        id: waiting
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/repository/a2_pilot.py waiting
+      - name: Verify synthetic receipts and render the Buildkite step
+        run: |
+          python3 -m pip install pytest PyYAML
+          python3 -m pytest -v tests/repository/test_a2_pilot.py
+
+  observe:
+    needs: source
+    if: always() && needs.source.outputs.check != ''
+    name: GitHub-only review replay
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Observe the same check twice without Buildkite access
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_CHECK: ${{ needs.source.outputs.check }}
+        run: python3 tests/repository/a2_pilot.py replay

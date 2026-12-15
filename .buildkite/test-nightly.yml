@@ -10,6 +10,12 @@ steps:
         command: bash .buildkite/build_image.sh
       - label: "Qwen-Image 2.1 Turbo · Ascend A2"
         key: qwen-image-agent-a2
+        notify:
+          - github_check:
+              name: inferrsi/a2-job
+              output:
+                title: A2 execution
+                summary: Execution status only. Evidence and review decisions are separate.
         secrets:
           HF_TOKEN: HF_TOKEN
           YIBU_API_KEY: YIBU_API_KEY
