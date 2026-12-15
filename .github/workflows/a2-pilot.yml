@@ -45,7 +45,7 @@ jobs:
   review:
     needs: pending
     if: needs.pending.outputs.key != ''
-    name: Review CPU evidence
+    name: ${{ needs.pending.outputs.key || 'Review withheld' }}
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
@@ -58,9 +58,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_KEY: ${{ needs.pending.outputs.key }}
         run: python3 tests/repository/a2_pilot.py review
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ needs.pending.outputs.key }}
-          path: review.md
-          retention-days: 14
-          if-no-files-found: error

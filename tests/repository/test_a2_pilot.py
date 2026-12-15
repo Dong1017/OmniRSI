@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from tests.repository.a2_cpu import measure, packet
-from tests.repository.a2_pilot import RELEASE, RUN, decide, digest, verify
+from tests.repository.a2_pilot import RELEASE, RUN, decide, digest, reviewed, verify
 
 ROOT = Path(__file__).resolve().parents[2]
 SHA = "a" * 40
@@ -48,7 +48,9 @@ def test_native_report_and_measurements(cpu):
         verify({**cpu, "results": {**cpu["results"], key: cpu["results"][key] + " "}}, SHA, JOB)
 
 
-@pytest.mark.parametrize("bad", ["unbound", "delivery", "final", "score", "quality", "mixed"])
+@pytest.mark.parametrize("bad", [
+    "unbound", "delivery", "final", "score", "speedup", "quality", "mixed",
+])
 def test_even_with_rehashed_report(cpu, bad):
     data = copy.deepcopy(cpu)
     doc = json.loads(data["campaign"])
@@ -60,6 +62,8 @@ def test_even_with_rehashed_report(cpu, bad):
         doc["final"] = None
     elif bad == "score":
         doc["metrics"][-1]["candidate"] /= 2
+    elif bad == "speedup":
+        doc["metrics"][-1]["speedup"] *= 2
     elif bad == "quality":
         doc["checks"][-1]["observation"]["quality_passed"] = False
     else:
@@ -90,6 +94,19 @@ def test_late_receipt_and_stale_checks(cpu):
             decide([run, {**release, **bad}], SHA, 10)
     with pytest.raises(ValueError):
         decide([run, release, release], SHA, 10)
+
+
+def test_only_success_for_this_revision_and_receipt_counts():
+    job = dict(name="Review CPU evidence 42", head_sha=SHA, conclusion="success")
+    history = dict(total_count=1, jobs=[job])
+    assert reviewed(history, SHA, job["name"])
+    assert not reviewed(history, "b" * 40, job["name"])
+    assert not reviewed(history, SHA, "Review CPU evidence 43")
+    for state in (None, "failure", "cancelled", "skipped"):
+        job["conclusion"] = state
+        assert not reviewed(history, SHA, job["name"])
+    with pytest.raises(ValueError):
+        reviewed(dict(total_count=2, jobs=[job]), SHA, job["name"])
 
 
 def test_two_workloads_rounded_log_replay_only(monkeypatch):

@@ -40,6 +40,7 @@ def verify(data, sha, job):
     require(f and f["status"] == "completed" and f["attempt_id"] == r["final_attempt_id"]
             and f["assessment_ref"] == a["assessment_ref"]
             == f"source:final/{f['attempt_id']}/observation.json"
+            and a["assessment_provenance"]["verification"] == "verified"
             and r["final_retest_initiator"] == "cpu_fixture", "wrong final")
     require(b["verified"] is c["verified"] is r["binding_verified"] is f["binding"]["verified"]
             is True and r["baseline_revision"] == b["fingerprint"] != c["fingerprint"]
@@ -51,6 +52,7 @@ def verify(data, sha, job):
     m, = [x for x in report["metrics"] if x["phase"] == "final"]
     obs = check["observation"]
     require(check["verdict"] == obs["verdict"] == "PASS" and obs["quality_passed"] is True
+            and obs["eligible"] is True and m["sample_counts"] == dict.fromkeys(SIDES, 2)
             and m["comparability"]["comparable"] is True
             and m["evidence_refs"] == [a["assessment_ref"]]
             and (m["name"], m["unit"], m["direction"], m["statistic"], m["repetitions"])
@@ -66,8 +68,12 @@ def verify(data, sha, job):
         times = [x["seconds"] for x in rows[2:]]
         require(times == obs["metrics"]["samples"][side]
                 and statistics.median(times) == m[side], "measurement mismatch")
-    require(m["candidate"] <= m["baseline"] * .99, "CPU target missed")
-    return m["baseline"], m["candidate"], r
+    before, after = m["baseline"], m["candidate"]
+    require(before == obs["baseline_score"] and after == obs["score"]
+            and all(math.isclose(x["improvement_pct"], 100 * (1 - after / before))
+                    and math.isclose(x["speedup"], before / after) for x in (m, obs)), "score")
+    require(after <= before * .99, "CPU target missed")
+    return before, after, r
 
 
 def decide(checks, sha, number):
@@ -115,6 +121,13 @@ def read(sha, n):
     return decide(page["check_runs"], sha, n)
 
 
+def reviewed(history, sha, key):
+    # Artifacts can disappear on re-run. Look across attempts of this invitation.
+    require(len(history["jobs"]) == history["total_count"], "incomplete review history")
+    return any(j["name"] == key and j["head_sha"] == sha and j["conclusion"] == "success"
+               for j in history["jobs"])
+
+
 def main(phase):
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
     pr, n, repo = event["pull_request"], event["number"], os.environ["GITHUB_REPOSITORY"]
@@ -132,7 +145,7 @@ def main(phase):
     else:
         raise TimeoutError("Evidence pending. Re-run this workflow on the same SHA.")
     run, release, before, after, receipt = result
-    key = f"cpu-review-{n}-{sha}-{release}"
+    key = f"Review CPU evidence {release}"
     current = api(f"pulls/{n}")
     require(current["state"] == "open" and current["draft"]
             and current["head"]["repo"]["full_name"] == repo == current["base"]["repo"]["full_name"]
@@ -144,12 +157,12 @@ def main(phase):
     issue = api("issues/9")
     require(n == 10 and issue["state"] == "open" and not issue["labels"]
             and not issue["comments"], "pilot stopped")
-    history = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/artifacts?name={key}")
-    state = "ALREADY_RESUMED" if history["total_count"] else "READY_FOR_REVIEW"
+    history = api(f"actions/runs/{os.environ['GITHUB_RUN_ID']}/jobs?filter=all&per_page=100")
+    state = "ALREADY_RESUMED" if reviewed(history, sha, key) else "READY_FOR_REVIEW"
     if phase == "watch":
         print(state, sha, release, flush=True)
         with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            if not history["total_count"]:
+            if state == "READY_FOR_REVIEW":
                 print(f"key={key}", file=out)
         return
     require(state == "READY_FOR_REVIEW" and key == os.environ["EXPECTED_KEY"], "stale invitation")
@@ -166,7 +179,6 @@ def main(phase):
         "No device or agent claim, code approval or merge."
     )
     print(report)
-    Path("review.md").write_text(report, encoding="utf-8")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
         print(report, file=out)
 
